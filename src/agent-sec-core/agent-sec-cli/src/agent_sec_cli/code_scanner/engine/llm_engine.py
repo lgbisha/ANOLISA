@@ -6,9 +6,8 @@ Uses a local Ollama model to judge whether code is safe to execute.
 import json
 import logging
 import os
-import re
 import time
-from typing import List, Optional
+from typing import Optional
 
 from agent_sec_cli.code_scanner.errors import (
     ErrLlmUnavailable,
@@ -105,7 +104,7 @@ SYSTEM_PROMPT = (
 # Verdict extraction
 # ---------------------------------------------------------------------------
 
-_JSON_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+_DECODER = json.JSONDecoder()
 
 
 def _extract_verdict(content: str) -> tuple[Optional[str], str]:
@@ -116,15 +115,17 @@ def _extract_verdict(content: str) -> tuple[Optional[str], str]:
     if not content:
         return None, ""
     text = content.strip()
-    # Try direct JSON first.
-    candidates: List[str] = []
-    if text.startswith("{") and text.endswith("}"):
-        candidates.append(text)
-    candidates.extend(_JSON_RE.findall(text))
-    for cand in candidates:
+    # Decode from each '{' so the outermost balanced object is a candidate.
+    # A flat regex cannot match nested objects, and fenced output keeps the
+    # model's reason instead of falling back to the raw blob.
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
         try:
-            obj = json.loads(cand)
-        except Exception:
+            obj, _ = _DECODER.raw_decode(text, index)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
             continue
         verdict = str(obj.get("verdict", "")).upper().strip()
         reason = str(obj.get("reason", "")).strip()
