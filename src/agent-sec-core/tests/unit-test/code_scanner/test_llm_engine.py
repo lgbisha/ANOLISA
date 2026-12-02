@@ -251,6 +251,11 @@ class TestExtractVerdict:
         verdict, reason = _extract_verdict(content)
         assert verdict == "DENY"
 
+    def test_malformed_object_falls_back_to_token(self) -> None:
+        content = '{ "verdict": "DENY", "reason": broken'
+        verdict, reason = _extract_verdict(content)
+        assert verdict == "DENY"
+
     def test_empty_string(self) -> None:
         verdict, reason = _extract_verdict("")
         assert verdict is None
