@@ -1,7 +1,7 @@
 """Attribute trusted Python tool execution to AW sessions on Linux (TID ABI v1)."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -32,6 +32,7 @@ from aw_sdk._tid_map import (
     store,
 )
 from aw_sdk._tid_streams import AsyncGeneratorSteps, GeneratorSteps, StreamLifetimes
+from aw_sdk.client import Task
 from aw_sdk.transport import AwError
 
 __all__ = [
@@ -58,11 +59,11 @@ class SessionSlotResolver:
         with self._lock, os.fdopen(
             open_private(self.path, os.O_RDONLY), "rb"
         ) as source:
-            info = os.fstat(source.fileno())
-            stamp = (info.st_dev, info.st_ino, info.st_ctime_ns)
-            if stamp != self._snapshot or session_id not in self._rows:
+            # Rapid atomic replacements can reuse both an inode and its ctime.
+            snapshot = source.read()
+            if snapshot != self._snapshot:
                 try:
-                    registry = json.load(source)
+                    registry = json.loads(snapshot)
                     if registry["version"] != "aw-sec-session-registry/v1alpha1":
                         raise ValueError()
                     rows = {}
@@ -77,13 +78,14 @@ class SessionSlotResolver:
                             or not 0 < slot < limit
                             or slot in used
                             or type(row["active"]) is not bool
+                            or type(row.get("pending", False)) is not bool
                         ):
                             raise ValueError()
                         used.add(slot)
                         rows[key] = row
                 except (KeyError, AttributeError, TypeError, ValueError) as error:
                     raise AwError("invalid_session_registry") from error
-                self._rows, self._snapshot = rows, stamp
+                self._rows, self._snapshot = rows, snapshot
             return self._rows.get(session_id)
 
     def has_binding(
@@ -126,7 +128,7 @@ class SessionSlotResolver:
         cwd: str | None = None,
     ) -> int:
         row = self._row(session_id)
-        if not row or not row["active"]:
+        if not row or not row["active"] or row.get("pending"):
             raise AwError("tid_carrier_session_unbound")
         for field, expected in (
             ("cwd", cwd),
@@ -227,6 +229,69 @@ class TidCarrier:
     def request(self, session_id: str) -> AbstractContextManager:
         """Bind the calling context for one admitted request."""
         return self.bind_request(session_id)()
+
+    def _tool_request(self, task: Task, session_id: str, session_epoch: str):
+        self._check()
+        if not isinstance(task, Task) or not task._active_scope():
+            raise AwError("tid_carrier_session_unacknowledged")
+        identity = dict(
+            cwd=task.cwd,
+            adapter=task.instance.capabilities.get("adapter"),
+            binding_id=task.instance.target,
+            instance_id=task.binding.get("instance_id"),
+            session_epoch=session_epoch,
+        )
+        if any(not isinstance(v, str) or not v.strip() for v in (session_id, *identity.values())):
+            raise AwError("tid_carrier_binding_mismatch")
+        try:
+            bound = self.bind_request(session_id, **identity)
+        except FileNotFoundError as error:
+            raise AwError("tid_carrier_session_unbound") from error
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self.install_executor()
+        return bound()
+
+    def run_tool(
+        self, task: Task, session_id: str, session_epoch: str, function: Callable,
+        /, *args: Any, **kwargs: Any,
+    ) -> Any:
+        """Run one eager tool on the Scope that registered the session.
+
+        Await an async function's result. Admission runs when execution begins.
+        Keep the Scope and carrier open through completion of all tool work.
+        An active registry row proves identity only, not kernel policy readiness.
+        """
+        call = function if inspect.isroutine(function) else getattr(function, "__call__", None)
+        if not callable(function) or any(
+            inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
+            for fn in (function, call)
+        ):
+            raise AwError("tid_carrier_unsupported_tool")
+
+        def eager(result):
+            if inspect.isawaitable(result) or isinstance(result, (Iterator, AsyncIterator)):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise AwError("tid_carrier_unsupported_tool")
+            return result
+
+        if inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(call):
+
+            async def run():
+                with self._tool_request(task, session_id, session_epoch):
+                    slot = self._session()
+                    result = await self._await(slot, function, *args, **kwargs)
+                    with self._scope(slot):
+                        return eager(result)
+
+            return run()
+
+        with self._tool_request(task, session_id, session_epoch), self._scope(self._session()):
+            return eager(function(*args, **kwargs))
 
     def _register(self) -> int:
         tid = threading.get_native_id()

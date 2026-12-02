@@ -188,7 +188,7 @@ spec:
 
 | Profile | 已验证客户端 | 受保护方法 |
 | --- | --- | --- |
-| `mcp.client.python` | CPython 3.11 上的 `mcp` 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.python` | CPython 3.11 上的 `mcp` 1.26.0、1.29.1、1.30.0 和 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
 | `mcp.client.ts` | Node.js ESM 加载的 `@modelcontextprotocol/sdk` 1.32.2 | `@modelcontextprotocol/sdk/client/index.js` 导出的 `Client.prototype.callTool` |
 
 准入调用前会核对包版本和方法指纹。Python 指纹取决于解释器字节码。Node.js Profile 固定了 ESM 导出方法的指纹，
@@ -304,6 +304,8 @@ Descriptor、配置及其父目录须由可信部署方控制。摘要用于发�
 `descriptorFile`／`descriptor_file`，确保对应 AW 可执行文件可用后重启。
 
 ## 通用应用接入
+
+Linux 文件工具和子进程创建的接入方式见[自定义 SDK 工具的线程归属](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 在 `aw.yaml` 中配置名为 `app`、`adapter: sdk` 的目标并保留应用普通 `argv`（应用自行启动，`aw run` 不启动 `adapter: sdk`）：
 
