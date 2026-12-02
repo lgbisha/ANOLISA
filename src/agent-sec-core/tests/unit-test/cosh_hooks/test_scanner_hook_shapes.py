@@ -23,19 +23,15 @@ from pathlib import Path
 
 import pytest
 
-_HOOKS_DIR = (
-    Path(__file__).resolve().parents[3] / "cosh-extension" / "hooks"
-)
+_HOOKS_DIR = Path(__file__).resolve().parents[3] / "cosh-extension" / "hooks"
 _CODE_SCANNER = _HOOKS_DIR / "code_scanner_hook.py"
 _PROMPT_SCANNER = _HOOKS_DIR / "prompt_scanner_hook.py"
 
-_MOCK_CLI_SCRIPT = f"#!{sys.executable}\n" + textwrap.dedent(
-    """\
+_MOCK_CLI_SCRIPT = f"#!{sys.executable}\n" + textwrap.dedent("""\
     import os, sys
     print(os.environ.get("_MOCK_CLI_OUTPUT", ""))
     sys.exit(0)
-    """
-)
+    """)
 
 
 @pytest.fixture()
@@ -88,7 +84,9 @@ class TestCoshCodeScannerShapes:
             json.dumps(
                 {
                     "verdict": "warn",
-                    "findings": [{"rule_id": "shell-curl-pipe", "desc_en": "curl pipe"}],
+                    "findings": [
+                        {"rule_id": "shell-curl-pipe", "desc_en": "curl pipe"}
+                    ],
                 }
             ),
         )
@@ -119,7 +117,12 @@ class TestCoshCodeScannerShapes:
             json.dumps(
                 {
                     "verdict": "warn",
-                    "findings": [123, "nope", {"desc_zh": "中文描述"}, {"desc_en": "english"}],
+                    "findings": [
+                        123,
+                        "nope",
+                        {"desc_zh": "中文描述"},
+                        {"desc_en": "english"},
+                    ],
                 }
             ),
         )
