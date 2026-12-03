@@ -55,7 +55,9 @@ pub fn now_iso() -> String {
 /// layout. Components must use the exact widths Python requires and input must
 /// be ASCII. The wider grammar Python also accepts (week dates, hour-only
 /// times, offset seconds, arbitrary separators) stays out of scope and is
-/// rejected rather than guessed at.
+/// rejected rather than guessed at. Leap seconds are rejected on every date,
+/// matching v1's `datetime.fromisoformat`: the lexer admits only seconds
+/// `00`–`59`.
 ///
 /// # Errors
 ///
@@ -117,7 +119,8 @@ pub fn normalize_iso_to_utc_iso(
 /// Stricter than user-facing parsing on purpose: callers must normalize before
 /// crossing the repository boundary, mirroring v1 `utc_iso_to_epoch`. Like v1,
 /// the valid offset-bearing spellings `fromisoformat` accepts (compact, hours
-/// only, space separated) parse here before the UTC check rejects them.
+/// only, space separated) parse here before the UTC check rejects them. Leap
+/// seconds are rejected like every other v1 parser.
 ///
 /// # Errors
 ///
@@ -762,5 +765,42 @@ mod tests {
             utc_iso_to_epoch(value, "ts"),
             Err(TimestampError::InvalidFormat { .. })
         ));
+    }
+
+    // Python's `datetime.fromisoformat` rejects `:60` on every date, so v1
+    // refuses these spellings. The lexer validates seconds as `00`–`59`, so a
+    // leap second never reaches storage as a string v1 clients cannot parse.
+
+    #[test]
+    fn leap_second_input_is_rejected_like_python() {
+        for value in [
+            "2016-12-31T23:59:60Z",
+            "2016-12-31T23:59:60.5Z",
+            "2026-01-02T03:04:60+00:00",
+            "2026-01-02 03:04:60+00:00",
+            "2016-12-31T23:59:60",
+        ] {
+            let err = parse_iso(value, "timestamp", NaivePolicy::Reject)
+                .expect_err("leap seconds must be rejected");
+            assert!(
+                matches!(err, TimestampError::InvalidFormat { .. }),
+                "{value}"
+            );
+        }
+        // The daemon's local-policy boundary sees the same rejection.
+        let err = parse_iso("2016-12-31T23:59:60Z", "timestamp", NaivePolicy::Local)
+            .expect_err("the naive policy never sees a leap second");
+        assert!(matches!(err, TimestampError::InvalidFormat { .. }));
+    }
+
+    #[test]
+    fn leap_seconds_do_not_reach_storage_or_the_repository_boundary() {
+        let err =
+            normalize_iso_to_utc_iso("2016-12-31T23:59:60Z", "timestamp", NaivePolicy::Reject)
+                .expect_err("ingestion must refuse leap seconds");
+        assert!(matches!(err, TimestampError::InvalidFormat { .. }));
+        let err = utc_iso_to_epoch("2016-12-31T23:59:60Z", "timestamp")
+            .expect_err("the repository boundary must refuse leap seconds");
+        assert!(matches!(err, TimestampError::InvalidFormat { .. }));
     }
 }
