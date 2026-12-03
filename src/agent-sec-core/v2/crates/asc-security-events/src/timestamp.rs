@@ -6,7 +6,8 @@
 //! than using `chrono`'s RFC 3339 helpers.
 
 use chrono::{
-    DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone, Utc,
+    DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat,
+    TimeZone, Utc,
 };
 
 use crate::error::TimestampError;
@@ -57,7 +58,8 @@ pub fn now_iso() -> String {
 /// times, offset seconds, arbitrary separators) stays out of scope and is
 /// rejected rather than guessed at. Leap seconds are rejected on every date,
 /// matching v1's `datetime.fromisoformat`: the lexer admits only seconds
-/// `00`–`59`.
+/// `00`–`59`. A UTC result outside Python's year range (`1..=9999`) is also
+/// rejected, matching v1's `astimezone(timezone.utc)` overflow.
 ///
 /// # Errors
 ///
@@ -69,6 +71,15 @@ pub fn parse_iso(
     field_name: &str,
     naive: NaivePolicy,
 ) -> Result<DateTime<Utc>, TimestampError> {
+    parse_iso_in_zone(value, field_name, naive, &Local)
+}
+
+fn parse_iso_in_zone<Tz: TimeZone>(
+    value: &str,
+    field_name: &str,
+    naive: NaivePolicy,
+    local_zone: &Tz,
+) -> Result<DateTime<Utc>, TimestampError> {
     let normalized = normalize_wire_form(value);
     let (parsed, offset) =
         parse_v1_form(&normalized).ok_or_else(|| TimestampError::InvalidFormat {
@@ -76,29 +87,31 @@ pub fn parse_iso(
             value: value.to_owned(),
         })?;
 
-    if let Some(offset_seconds) = offset {
+    let utc = if let Some(offset_seconds) = offset {
         let zone =
             FixedOffset::east_opt(offset_seconds).ok_or_else(|| TimestampError::InvalidFormat {
                 field: field_name.to_owned(),
                 value: value.to_owned(),
             })?;
-        return zone
-            .from_local_datetime(&parsed)
+        zone.from_local_datetime(&parsed)
             .single()
             .map(|local| local.with_timezone(&Utc))
             .ok_or_else(|| TimestampError::InvalidFormat {
                 field: field_name.to_owned(),
                 value: value.to_owned(),
-            });
-    }
-
-    match naive {
-        NaivePolicy::Local => local_to_utc(parsed, field_name),
-        NaivePolicy::Utc => Ok(Utc.from_utc_datetime(&parsed)),
-        NaivePolicy::Reject => Err(TimestampError::MissingTimezone {
-            field: field_name.to_owned(),
-        }),
-    }
+            })?
+    } else {
+        match naive {
+            NaivePolicy::Local => resolve_local(local_zone, &parsed, field_name)?,
+            NaivePolicy::Utc => Utc.from_utc_datetime(&parsed),
+            NaivePolicy::Reject => {
+                return Err(TimestampError::MissingTimezone {
+                    field: field_name.to_owned(),
+                });
+            }
+        }
+    };
+    ensure_v1_range(utc, field_name, value)
 }
 
 /// Normalizes an ISO timestamp to a UTC-aware ISO string.
@@ -120,7 +133,8 @@ pub fn normalize_iso_to_utc_iso(
 /// crossing the repository boundary, mirroring v1 `utc_iso_to_epoch`. Like v1,
 /// the valid offset-bearing spellings `fromisoformat` accepts (compact, hours
 /// only, space separated) parse here before the UTC check rejects them. Leap
-/// seconds are rejected like every other v1 parser.
+/// seconds are rejected like every other v1 parser. [`parse_iso`] never emits a
+/// normalized year outside `1..=9999`, so every stored value converts here.
 ///
 /// # Errors
 ///
@@ -176,17 +190,42 @@ pub fn epoch_to_utc_iso(epoch: f64) -> Result<String, TimestampError> {
         .ok_or(TimestampError::InvalidEpoch { epoch })
 }
 
-fn local_to_utc(value: NaiveDateTime, field_name: &str) -> Result<DateTime<Utc>, TimestampError> {
+fn resolve_local<Tz: TimeZone>(
+    zone: &Tz,
+    value: &NaiveDateTime,
+    field_name: &str,
+) -> Result<DateTime<Utc>, TimestampError> {
     // `astimezone()` on a naive datetime resolves ambiguity toward the first
     // (earlier) offset, which matches `earliest()` here.
-    Local
-        .from_local_datetime(&value)
+    zone.from_local_datetime(value)
         .earliest()
         .map(|local| local.with_timezone(&Utc))
         .ok_or_else(|| TimestampError::InvalidFormat {
             field: field_name.to_owned(),
             value: value.to_string(),
         })
+}
+
+/// Rejects a UTC result outside Python's `datetime` range (years `1..=9999`).
+///
+/// v1 raises when `astimezone(timezone.utc)` overflows, so an offset-bearing
+/// input near either bound can fail even though its own year is valid. Rows
+/// written by an earlier v2 build (canonical UTC year-zero strings) stay
+/// readable because the repository reader returns stored timestamps without
+/// re-parsing them; rejecting here keeps new normalizations from producing a
+/// value the repository boundary would refuse, without dropping old rows.
+fn ensure_v1_range(
+    value: DateTime<Utc>,
+    field_name: &str,
+    original: &str,
+) -> Result<DateTime<Utc>, TimestampError> {
+    if (1..=9999).contains(&value.year()) {
+        return Ok(value);
+    }
+    Err(TimestampError::InvalidFormat {
+        field: field_name.to_owned(),
+        value: original.to_owned(),
+    })
 }
 
 /// Parses the strict Issue #7902 compatibility subset accepted by [`parse_iso`].
@@ -362,9 +401,12 @@ fn parse_time_part(value: &str) -> Option<NaiveTime> {
     )
 }
 
-/// Parses an optional fractional second, mirroring Python's microsecond
-/// resolution: extra digits beyond six are truncated, short fractions are
-/// right-padded with zeros. A bare dot with no digits is rejected.
+/// Parses an optional fractional second.
+///
+/// The typed result keeps nanosecond precision, as the previous chrono path
+/// did; `format_utc_iso` and `utc_iso_to_epoch` still truncate to the
+/// microsecond Python stores. Digits beyond nine are ignored, and a bare dot
+/// with no digits is rejected.
 fn parse_nanoseconds(fraction: Option<&str>) -> Option<u32> {
     let Some(fraction) = fraction else {
         return Some(0);
@@ -372,16 +414,16 @@ fn parse_nanoseconds(fraction: Option<&str>) -> Option<u32> {
     if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let mut micros = 0u32;
+    let mut nanos = 0u32;
     let mut digits = 0u32;
-    for byte in fraction.bytes().take(6) {
-        micros = micros * 10 + u32::from(byte - b'0');
+    for byte in fraction.bytes().take(9) {
+        nanos = nanos * 10 + u32::from(byte - b'0');
         digits += 1;
     }
-    for _ in digits..6 {
-        micros *= 10;
+    for _ in digits..9 {
+        nanos *= 10;
     }
-    Some(micros * 1000)
+    Some(nanos)
 }
 
 fn parse_two_digits(value: &str) -> Option<u8> {
@@ -683,11 +725,36 @@ mod tests {
     fn local_policy_resolves_bare_date() {
         let parsed = parse_iso("2026-01-02", "ts", NaivePolicy::Local)
             .expect("local policy resolves a bare date");
-        let utc_midnight = Utc
-            .with_ymd_and_hms(2026, 1, 2, 0, 0, 0)
+        let naive = NaiveDate::from_ymd_opt(2026, 1, 2)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid midnight");
+        let expected = Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .expect("local offset exists")
+            .with_timezone(&Utc);
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn local_policy_uses_the_zone_offset_exactly() {
+        // A controlled non-UTC zone proves the naive date is resolved there
+        // rather than unconditionally assumed to be UTC.
+        let east_eight = FixedOffset::east_opt(8 * 3600).expect("+08:00 is valid");
+        let parsed = parse_iso_in_zone("2026-01-02", "ts", NaivePolicy::Local, &east_eight)
+            .expect("local policy resolves a bare date");
+        let expected = Utc
+            .with_ymd_and_hms(2026, 1, 1, 16, 0, 0)
             .single()
-            .expect("valid UTC midnight");
-        assert!((parsed.timestamp() - utc_midnight.timestamp()).abs() < 24 * 3600);
+            .expect("valid UTC instant");
+        assert_eq!(parsed, expected);
+        assert_ne!(
+            parsed,
+            Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0)
+                .single()
+                .expect("valid UTC midnight")
+        );
     }
 
     // Regression: the lexer slices `str` at fixed byte offsets, which only
@@ -802,5 +869,65 @@ mod tests {
         let err = utc_iso_to_epoch("2016-12-31T23:59:60Z", "timestamp")
             .expect_err("the repository boundary must refuse leap seconds");
         assert!(matches!(err, TimestampError::InvalidFormat { .. }));
+    }
+
+    #[test]
+    fn utc_conversion_outside_python_range_is_rejected() {
+        // Both bounds stay valid when the UTC result is in range.
+        for value in ["0001-01-01T00:00:00+00:00", "9999-12-31T23:59:59+00:00"] {
+            assert_eq!(
+                normalize_iso_to_utc_iso(value, "ts", NaivePolicy::Reject).unwrap(),
+                value
+            );
+        }
+        // An offset can push the UTC result past either end while the input
+        // year itself is valid; v1's `astimezone` raises for the same values.
+        for value in ["0001-01-01T00:30:00+01:00", "9999-12-31T23:30:00-01:00"] {
+            let err = parse_iso(value, "ts", NaivePolicy::Reject)
+                .expect_err("a UTC year outside 1..=9999 is rejected");
+            match err {
+                TimestampError::InvalidFormat {
+                    field,
+                    value: reported,
+                } => {
+                    assert_eq!(field, "ts");
+                    assert_eq!(reported, value);
+                }
+                other => panic!("unexpected error for {value}: {other:?}"),
+            }
+            assert!(normalize_iso_to_utc_iso(value, "ts", NaivePolicy::Reject).is_err());
+        }
+    }
+
+    #[test]
+    fn normalized_output_always_converts_at_the_repository_boundary() {
+        // The normalization-to-repository invariant: every string this module
+        // emits must be accepted by the epoch conversion the SQLite writer uses.
+        for value in [
+            "0001-01-01T00:00:00+00:00",
+            "9999-12-31T23:59:59+00:00",
+            "0001-01-01T00:30:00+01:00",
+            "9999-12-31T23:30:00-01:00",
+            "2026-01-02T03:04:05,123456+00:00",
+            "20260102T030405+0800",
+        ] {
+            if let Ok(normalized) = normalize_iso_to_utc_iso(value, "ts", NaivePolicy::Reject) {
+                utc_iso_to_epoch(&normalized, "ts").unwrap_or_else(|error| {
+                    panic!("{value} normalized to {normalized}: {error:?}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn typed_result_keeps_nanoseconds_while_outputs_truncate() {
+        // The typed result preserves precision like the previous chrono path;
+        // the string and epoch outputs keep Python's microsecond resolution.
+        let value = "2026-01-02T03:04:05.123456789Z";
+        let parsed = parse_iso(value, "ts", NaivePolicy::Reject).unwrap();
+        assert_eq!(parsed.timestamp_subsec_nanos(), 123_456_789);
+        assert_eq!(format_utc_iso(parsed), "2026-01-02T03:04:05.123456+00:00");
+        let epoch = utc_iso_to_epoch(value, "ts").unwrap();
+        assert!((epoch - 1_767_323_045.123_456).abs() < 1e-6);
     }
 }
