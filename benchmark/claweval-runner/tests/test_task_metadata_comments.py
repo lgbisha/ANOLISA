@@ -1,6 +1,7 @@
 """Run the actual inventory script on ordinary flat task YAML with comments."""
 
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
@@ -85,6 +86,16 @@ class TaskMetadataCommentTests(unittest.TestCase):
             module._load_yaml_simple(path),
             {"task_name": "Task # one", "difficulty": "hard"},
         )
+
+    def test_json_inventory_keeps_literal_quotes_at_scalar_boundaries(self) -> None:
+        self.write_task(
+            "task_id: T001_demo\n"
+            'task_name: "The editors\'"\n'
+            "category: '\"Review\"' # label\n"
+        )
+        row, = json.loads(self.run_inventory("--format", "json"))
+        self.assertEqual(row["task_name"], "The editors'")
+        self.assertEqual(row["category"], '"Review"')
 
     def test_hash_characters_inside_values_remain_data(self) -> None:
         path = self.write_task(
