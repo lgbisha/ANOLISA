@@ -79,3 +79,20 @@ def test_fix_env_succeeds_when_config_absent(script_mod, tmp_path, capsys):
         fix_docker.assert_called_once()
     out = capsys.readouterr().out
     assert "issue(s) remain" not in out
+
+
+@pytest.mark.parametrize("remaining, expected_exit", [(["workspace still present"], 2), ([], 0)])
+def test_fix_rechecks_after_no_recorded_actions(script_mod, tmp_path, monkeypatch, remaining, expected_exit):
+    monkeypatch.setattr(script_mod, "OPENCLAW_CONFIG", tmp_path / "absent.json")
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--fix"])
+    for helper in ("_fix_filesystem", "_fix_processes", "_fix_docker_containers",
+                   "check_processes", "check_docker_containers"):
+        monkeypatch.setattr(script_mod, helper, lambda: [])
+    observations = iter((["workspace present before cleanup"], remaining))
+    monkeypatch.setattr(script_mod, "check_filesystem", lambda: next(observations))
+
+    with pytest.raises(SystemExit) as result:
+        script_mod.main()
+
+    assert result.value.code == expected_exit
+    assert list(observations) == []

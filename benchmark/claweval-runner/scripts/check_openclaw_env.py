@@ -366,13 +366,12 @@ def fix_env() -> bool:
     fs_removed = _fix_filesystem()
     actions.extend(fs_removed)
 
-    if not actions:
-        print("  Nothing to clean up")
-        return True
-
-    print(f"  Cleanup actions ({len(actions)}):")
-    for action in actions:
-        print(f"    ✓ {action}")
+    if actions:
+        print(f"  Cleanup actions ({len(actions)}):")
+        for action in actions:
+            print(f"    ✓ {action}")
+    else:
+        print("  No cleanup actions recorded")
 
     # Final check to verify environment is clean
     remaining_issues = (check_config() + check_filesystem()
