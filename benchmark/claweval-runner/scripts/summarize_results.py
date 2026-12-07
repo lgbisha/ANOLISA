@@ -126,8 +126,10 @@ def load_reports(report_dir: str | None) -> dict:
         try:
             with open(rp) as f:
                 report = json.load(f)
-            trace_file = report.get("trace_file", "")
-            if trace_file:
+            if not isinstance(report, dict):
+                continue
+            trace_file = report.get("trace_file")
+            if isinstance(trace_file, str) and trace_file:
                 reports[trace_file] = report
         except (json.JSONDecodeError, KeyError):
             continue

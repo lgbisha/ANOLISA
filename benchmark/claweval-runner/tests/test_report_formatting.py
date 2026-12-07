@@ -23,6 +23,20 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
+@pytest.mark.parametrize("unrelated", [[], {"trace_file": ["not-a-filename"]}])
+def test_summary_loads_trial_reports_from_mixed_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unrelated: object
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from summarize_results import load_reports
+
+    (tmp_path / "batch_results.json").write_text(json.dumps(unrelated))
+    report = {"trace_file": "T001_abc.jsonl", "passed": False}
+    (tmp_path / "trial.json").write_text(json.dumps(report))
+
+    assert load_reports(str(tmp_path)) == {"T001_abc.jsonl": report}
+
+
 @pytest.fixture(params=["analyze", "summarize_results"])
 def entrypoint(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
